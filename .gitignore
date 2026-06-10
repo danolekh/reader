@@ -1,0 +1,9 @@
+# Zig build artifacts
+.zig-cache/
+zig-out/
+
+# Test books — DRM-free but large binaries; not source. (per DFB-19/DFB-25)
+books/
+
+# macOS
+.DS_Store
