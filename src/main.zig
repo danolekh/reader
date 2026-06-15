@@ -2,6 +2,68 @@ const std = @import("std");
 const Io = std.Io;
 
 const reader = @import("reader");
+const Epub = @import("epub.zig");
+const Book = @import("book.zig");
+const Xml = @import("xml.zig");
+
+const ReaderEror = error{MissingPath};
+
+fn getBookPath(alloc: std.mem.Allocator, args: std.process.Args) ![:0]u8 {
+    const slice = try args.toSlice(alloc);
+    defer alloc.free(slice);
+    if (slice.len < 2) return ReaderEror.MissingPath;
+    return try alloc.dupeSentinel(u8, slice[1], 0);
+}
+
+// don't forget to defer fileReader.file.close(io)
+fn getFileReader(io: std.Io, path: [:0]u8, buf: []u8) !std.Io.File.Reader {
+    const file = try Io.Dir.cwd().openFile(io, path, .{});
+    return file.reader(io, buf);
+}
+
+fn readBookFile(alloc: std.mem.Allocator, fileReader: *std.Io.File.Reader) !void {
+    Epub.isEpub(&fileReader.interface) catch |err| switch (err) {
+        error.NotEpubError => {
+            std.log.err("Provided file is not an epub", .{});
+            return;
+        },
+        else => return err,
+    };
+
+    const contents = try fileReader.interface.allocRemaining(alloc, .unlimited);
+    defer alloc.free(contents);
+
+    std.log.info("read {d} bytes", .{contents.len});
+    std.log.info("read {d} kilobytes", .{contents.len / 1000});
+    var hex: [48]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&hex);
+    for (contents[0..@min(16, contents.len)]) |b| try w.print("{x:0>2} ", .{b});
+    std.log.info("first 16 bytes: {s}", .{w.buffered()});
+
+    var it = try std.zip.Iterator.init(fileReader);
+    var name_buf: [std.fs.max_path_bytes]u8 = undefined;
+
+    const cdHeaderSize = @sizeOf(std.zip.CentralDirectoryFileHeader);
+
+    while (try it.next()) |entry| {
+        try fileReader.seekTo(entry.header_zip_offset + cdHeaderSize);
+        const name = name_buf[0..entry.filename_len];
+        try fileReader.interface.readSliceAll(name);
+
+        std.log.info("filename: {s}", .{name});
+    }
+}
+
+const eocdMagic = [_]u8{ 0x50, 0x4B, 0x05, 0x06 };
+
+fn findEOCD(alloc: std.mem.Allocator, fileReader: *std.Io.File.Reader) !void {
+    const contents = try fileReader.interface.allocRemaining(alloc, .unlimited);
+    defer alloc.free(contents);
+
+    const index = std.mem.lastIndexOf(u8, contents, &eocdMagic);
+
+    std.log.info("EOCD is located at {any} byte", .{index});
+}
 
 pub fn main(init: std.process.Init) !void {
     var gpa: std.heap.DebugAllocator(.{}) = .init;
@@ -9,26 +71,45 @@ pub fn main(init: std.process.Init) !void {
     defer _ = gpa.deinit();
     const alloc = gpa.allocator();
 
-    // Accessing command line arguments:
-    const args = try init.minimal.args.toSlice(alloc);
-    defer alloc.free(args);
+    const bookPath = getBookPath(alloc, init.minimal.args) catch |err| switch (err) {
+        error.MissingPath => {
+            std.log.err("Book path is not provided", .{});
+            return;
+        },
+        else => return err,
+    };
+    defer alloc.free(bookPath);
 
-    const bookPath = args[1];
+    var book = try Book.init(alloc, init.io, bookPath);
+    defer book.deinit();
 
-    // In order to do I/O operations need an `Io` instance.
-    const io = init.io;
+    const chapters = book.chapters();
+    for (chapters.items) |chapter| {
+        std.log.debug("chapter {s}", .{chapter});
+        try book.readChapter(chapter);
+    }
 
-    const file = try Io.Dir.cwd().openFile(io, bookPath, .{});
-    defer file.close(io);
+    // for (book.opfData.spine.items, 0..) |item, idx| {
+    //     const mi = book.opfData.manifest.get(item);
+    //     if (mi) |mitem| {
+    //         std.log.debug("spine item {s} href {s} media type {s}", .{ item, mitem.href, mitem.mediaType });
 
-    var buf: [4096]u8 = undefined;
-    var file_reader = file.reader(io, &buf);
-    const contents = try file_reader.interface.allocRemaining(alloc, .unlimited);
-    defer alloc.free(contents);
-
-    std.debug.print("read {d} bytes", .{contents.len});
-    std.debug.print("read {d} kilobytes", .{contents.len / 1000});
-    for (contents[0..@min(16, contents.len)]) |b| std.debug.print("{x:0>2} ", .{b});
+    //         if (idx == 1) {
+    //             const content = try book.epub.getEntryContent(alloc, mitem.href);
+    //             var chunks = try Xml.parse(alloc, content);
+    //             defer Xml.deinitChunks(alloc, &chunks);
+    //             for (chunks.items) |chunk| {
+    //                 switch (chunk) {
+    //                     .text => |t| {
+    //                         std.log.debug("{s}", .{t});
+    //                     },
+    //                     else => {},
+    //                 }
+    //             }
+    //             defer alloc.free(content);
+    //         }
+    //     }
+    // }
 }
 
 test "simple test" {
