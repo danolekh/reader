@@ -142,6 +142,76 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_mod_tests.step);
     test_step.dependOn(&run_exe_tests.step);
 
+    // The C ABI library: compiles src/c_api.zig (the export fns) into a static
+    // libreader.a that a C/Swift host links against. `zig build` installs it to
+    // zig-out/lib/. linkLibC because the C ABI uses std.heap.c_allocator.
+    const lib = b.addLibrary(.{
+        .name = "reader",
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/c_api.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true, // C ABI uses std.heap.c_allocator
+        }),
+    });
+    b.installArtifact(lib); // → zig-out/lib/libreader.a
+
+    // ── Drift guard: include/reader.h must match c_api.zig's exports ──────────
+    // Translate the public header and link it against the actual lib in a test;
+    // a header symbol with no matching export fails to link. See src/header_test.zig.
+    const reader_h = b.addTranslateC(.{
+        .root_source_file = b.path("include/reader.h"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const header_guard = b.addTest(.{
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/header_test.zig"),
+            .target = target,
+            .optimize = optimize,
+            .link_libc = true,
+        }),
+    });
+    header_guard.root_module.addImport("reader_h", reader_h.createModule());
+    header_guard.root_module.linkLibrary(lib);
+    test_step.dependOn(&b.addRunArtifact(header_guard).step);
+
+    // ── `zig build macos`: stage the C interface for the SwiftPM app ─────────
+    // Package.swift's systemLibrary target + linker read macos/CReader/. include/
+    // is the source of truth; macos/CReader/ is generated (gitignored).
+    //
+    // The staged archive is a dedicated ReleaseFast build (fast engine in the app,
+    // and no ubsan runtime whose softfloat builtins fail to resolve under Apple's
+    // ld), then repackaged with `libtool -static` — Zig's archiver emits members
+    // that aren't 8-byte aligned, which Apple's ld rejects (same fix as Ghostty's
+    // LibtoolStep).
+    const macos_lib = b.addLibrary(.{
+        .name = "reader",
+        .linkage = .static,
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("src/c_api.zig"),
+            .target = target,
+            .optimize = .ReleaseFast,
+            .link_libc = true,
+        }),
+    });
+
+    const libtool = b.addSystemCommand(&.{ "libtool", "-static", "-o" });
+    const aligned_lib = libtool.addOutputFileArg("libreader.a");
+    libtool.addFileArg(macos_lib.getEmittedBin());
+
+    const macos_step = b.step("macos", "Stage libreader + headers into macos/CReader for SwiftPM");
+    const stage_dir = "../macos/CReader"; // relative to the install prefix (zig-out)
+    inline for (.{
+        .{ aligned_lib, "libreader.a" },
+        .{ b.path("include/reader.h"), "reader.h" },
+        .{ b.path("include/module.modulemap"), "module.modulemap" },
+    }) |pair| {
+        const inst = b.addInstallFileWithDir(pair[0], .{ .custom = stage_dir }, pair[1]);
+        macos_step.dependOn(&inst.step);
+    }
+
     // Just like flags, top level steps are also listed in the `--help` menu.
     //
     // The Zig build system is entirely implemented in userland, which means

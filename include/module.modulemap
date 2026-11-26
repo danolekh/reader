@@ -1,0 +1,4 @@
+module CReader {
+    header "reader.h"
+    export *
+}
